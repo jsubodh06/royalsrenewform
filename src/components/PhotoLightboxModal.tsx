@@ -6,7 +6,12 @@ import {
   resolveFullMediaUrl,
   downloadMediaImage
 } from '../lib/media.ts';
-import { isAuthorizedFirebaseAdmin, resolvePhotoFromFirestore } from '../lib/firestoreStore.ts';
+import {
+  getCachedPhotoFromFirestore,
+  isAuthorizedFirebaseAdmin,
+  isFirestoreQuotaCooldownActive,
+  resolvePhotoFromFirestore,
+} from '../lib/firestoreStore.ts';
 
 export interface PreviewPhotoState {
   title: string;
@@ -27,7 +32,7 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, o
 
   useEffect(() => {
     setImgError(false);
-    setFallbackSrc(null);
+    setFallbackSrc(photo?.url ? getCachedPhotoFromFirestore(photo.url) : null);
   }, [photo?.url]);
 
   useEffect(() => {
@@ -167,6 +172,8 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, o
               <p className="text-sm font-semibold">
                 {isExternal
                   ? 'Inline preview unavailable for this external link.'
+                  : isFirestoreQuotaCooldownActive()
+                  ? 'Photo preview is temporarily unavailable.'
                   : !firebaseReady
                   ? 'Photo is not stored on this temporary server container.'
                   : 'Image file not found on server or Cloud Archive.'}
@@ -174,6 +181,8 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, o
               <p className="text-xs text-white/65 leading-relaxed">
                 {isExternal
                   ? 'If this is a Google Drive link, make sure sharing is set to "Anyone with the link can view", or open it directly using the button above.'
+                  : isFirestoreQuotaCooldownActive()
+                  ? 'Our photo archive is experiencing high server traffic right now. Please try viewing this photo again in a few moments.'
                   : !firebaseReady
                   ? 'Connect Google Cloud Archive on the Admin dashboard to load archived member photos from Firestore.'
                   : 'This photo URL may reference a temporary file from an older deployment that was never backed up to Cloud Firestore.'}

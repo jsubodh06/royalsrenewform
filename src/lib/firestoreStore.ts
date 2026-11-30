@@ -21,6 +21,52 @@ import {
 const photoMemoryCache = new Map<string, string>();
 const inflightPhotoFetches = new Map<string, Promise<string | null>>();
 
+const COLLECTION_CACHE_TTL_MS = 5 * 60 * 1000;
+const QUOTA_COOLDOWN_MS = 60 * 1000;
+
+let quotaCooldownUntilMs = 0;
+let familyRegsCache: { data: any[]; fetchedAt: number } | null = null;
+let inflightFamilyRegsFetch: Promise<any[]> | null = null;
+let newAppsCache: { data: any[]; fetchedAt: number } | null = null;
+let inflightNewAppsFetch: Promise<any[]> | null = null;
+
+export function invalidateFirestoreCollectionCaches(): void {
+  familyRegsCache = null;
+  newAppsCache = null;
+}
+
+export function isFirestoreQuotaCooldownActive(): boolean {
+  return Date.now() < quotaCooldownUntilMs;
+}
+
+export function isFirestoreQuotaExceededError(error: unknown): boolean {
+  const code = String((error as any)?.code || '').toLowerCase();
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+  let combined = `${code} ${rawMessage}`.toLowerCase();
+  try {
+    const parsed = JSON.parse(rawMessage);
+    if (parsed && typeof parsed.error === 'string') {
+      combined += ` ${parsed.error.toLowerCase()}`;
+    }
+  } catch {}
+  return (
+    code === 'resource-exhausted' ||
+    code === 'firestore/resource-exhausted' ||
+    combined.includes('resource-exhausted') ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('quota') ||
+    combined.includes('rate limit') ||
+    combined.includes('too many requests') ||
+    combined.includes('429')
+  );
+}
+
+function markQuotaCooldownIfNeeded(error: unknown): void {
+  if (isFirestoreQuotaExceededError(error)) {
+    quotaCooldownUntilMs = Date.now() + QUOTA_COOLDOWN_MS;
+  }
+}
+
 function clampStr(val: unknown, maxLen: number): string {
   if (val === null || val === undefined) return '';
   return String(val).trim().slice(0, maxLen);
@@ -88,6 +134,16 @@ export function extractPhotoIdFromUrl(url?: string | null): string | null {
     }
   }
   return null;
+}
+
+export function getCachedPhotoFromFirestore(urlOrFilename?: string | null): string | null {
+  if (!urlOrFilename) return null;
+  const trimmed = String(urlOrFilename).trim();
+  const photoId =
+    extractPhotoIdFromUrl(trimmed) ||
+    (/^[a-zA-Z0-9_\-.]+\.(jpg|jpeg|png|webp)$/i.test(trimmed) ? trimmed : null);
+  if (!photoId) return null;
+  return photoMemoryCache.get(photoId) ?? null;
 }
 
 export function isAuthorizedFirebaseAdmin(): boolean {
@@ -299,6 +355,8 @@ export async function saveFamilyRegistrationToFirestore(reg: any): Promise<void>
     }
   }
 
+  invalidateFirestoreCollectionCaches();
+
   // Also mirror/update new member applications in dedicated Firestore collection
   if (payload.membership_type === 'new') {
     const subRole = payload.submitted_by_role;
@@ -372,6 +430,7 @@ export async function saveNewMemberApplicationToFirestore(appRecord: any): Promi
         handleFirestoreError(createErr, OperationType.CREATE, path);
       }
     }
+    invalidateFirestoreCollectionCaches();
     return;
   }
 
@@ -389,6 +448,7 @@ export async function saveNewMemberApplicationToFirestore(appRecord: any): Promi
       handleFirestoreError(createErr, OperationType.CREATE, path);
     }
   }
+  invalidateFirestoreCollectionCaches();
 }
 
 async function compressFileForFirestoreDataUrl(file: File): Promise<{ dataUrl: string; mimeType: string }> {
@@ -490,6 +550,10 @@ export async function resolvePhotoFromFirestore(urlOrFilename?: string | null): 
     return null;
   }
 
+  if (isFirestoreQuotaCooldownActive()) {
+    return null;
+  }
+
   if (inflightPhotoFetches.has(photoId)) {
     return inflightPhotoFetches.get(photoId)!;
   }
@@ -507,6 +571,7 @@ export async function resolvePhotoFromFirestore(urlOrFilename?: string | null): 
       }
       return null;
     } catch (error) {
+      markQuotaCooldownIfNeeded(error);
       handleFirestoreError(error, OperationType.GET, path);
     } finally {
       inflightPhotoFetches.delete(photoId);
@@ -525,42 +590,90 @@ function sortByTimestampDesc(items: any[]): any[] {
   });
 }
 
-export async function fetchAllFamilyRegistrationsFromFirestore(): Promise<any[]> {
-  const path = 'family_registrations';
-  try {
-    const snap = await getDocs(collection(db, path));
-    const list = snap.docs.map((d) => {
-      const data = d.data() || {};
-      return {
-        ...data,
-        reg_id: data.reg_id || d.id,
-        _docId: d.id,
-        _source: 'firestore',
-      };
-    });
-    return sortByTimestampDesc(list);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+export async function fetchAllFamilyRegistrationsFromFirestore(forceRefresh = false): Promise<any[]> {
+  if (
+    !forceRefresh &&
+    familyRegsCache &&
+    Date.now() - familyRegsCache.fetchedAt < COLLECTION_CACHE_TTL_MS
+  ) {
+    return familyRegsCache.data;
   }
+
+  if (inflightFamilyRegsFetch) {
+    return inflightFamilyRegsFetch;
+  }
+
+  const path = 'family_registrations';
+  const fetchPromise = (async () => {
+    try {
+      const snap = await getDocs(collection(db, path));
+      const list = sortByTimestampDesc(
+        snap.docs.map((d) => {
+          const data = d.data() || {};
+          return {
+            ...data,
+            reg_id: data.reg_id || d.id,
+            _docId: d.id,
+            _source: 'firestore',
+          };
+        })
+      );
+      quotaCooldownUntilMs = 0;
+      familyRegsCache = { data: list, fetchedAt: Date.now() };
+      return list;
+    } catch (error) {
+      markQuotaCooldownIfNeeded(error);
+      handleFirestoreError(error, OperationType.LIST, path);
+    } finally {
+      inflightFamilyRegsFetch = null;
+    }
+  })();
+
+  inflightFamilyRegsFetch = fetchPromise;
+  return fetchPromise;
 }
 
-export async function fetchAllNewMemberApplicationsFromFirestore(): Promise<any[]> {
-  const path = 'new_member_applications';
-  try {
-    const snap = await getDocs(collection(db, path));
-    const list = snap.docs.map((d) => {
-      const data = d.data() || {};
-      return {
-        ...data,
-        app_id: data.app_id || d.id,
-        _docId: d.id,
-        _source: 'firestore',
-      };
-    });
-    return sortByTimestampDesc(list);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+export async function fetchAllNewMemberApplicationsFromFirestore(forceRefresh = false): Promise<any[]> {
+  if (
+    !forceRefresh &&
+    newAppsCache &&
+    Date.now() - newAppsCache.fetchedAt < COLLECTION_CACHE_TTL_MS
+  ) {
+    return newAppsCache.data;
   }
+
+  if (inflightNewAppsFetch) {
+    return inflightNewAppsFetch;
+  }
+
+  const path = 'new_member_applications';
+  const fetchPromise = (async () => {
+    try {
+      const snap = await getDocs(collection(db, path));
+      const list = sortByTimestampDesc(
+        snap.docs.map((d) => {
+          const data = d.data() || {};
+          return {
+            ...data,
+            app_id: data.app_id || d.id,
+            _docId: d.id,
+            _source: 'firestore',
+          };
+        })
+      );
+      quotaCooldownUntilMs = 0;
+      newAppsCache = { data: list, fetchedAt: Date.now() };
+      return list;
+    } catch (error) {
+      markQuotaCooldownIfNeeded(error);
+      handleFirestoreError(error, OperationType.LIST, path);
+    } finally {
+      inflightNewAppsFetch = null;
+    }
+  })();
+
+  inflightNewAppsFetch = fetchPromise;
+  return fetchPromise;
 }
 
 export async function updateRegistrationStatusInFirestore(
@@ -574,7 +687,9 @@ export async function updateRegistrationStatusInFirestore(
       updated_at: new Date().toISOString(),
       updatedAt: serverTimestamp(),
     });
+    invalidateFirestoreCollectionCaches();
   } catch (error) {
+    markQuotaCooldownIfNeeded(error);
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -624,16 +739,34 @@ function isValidFirestorePhotoId(id: string): boolean {
   return id.length >= 3 && id.length <= 160 && /^[a-zA-Z0-9_.\-]+$/.test(id);
 }
 
-export function formatFirestoreErrorMessage(err: unknown): string {
+export function formatFirestoreErrorMessage(
+  err: unknown,
+  context: 'admin' | 'member' = 'admin'
+): string {
+  if (isFirestoreQuotaExceededError(err)) {
+    return context === 'member'
+      ? 'Our servers are currently experiencing high traffic. Your details remain safely on this page—please wait a few minutes and try submitting again.'
+      : 'Cloud records are temporarily unavailable due to high server traffic. Showing locally available records for now—please try refreshing again shortly.';
+  }
+
   const raw = err instanceof Error ? err.message : String(err || 'Operation failed');
   try {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.error === 'string') {
       const lower = parsed.error.toLowerCase();
       if (lower.includes('permission') || lower.includes('insufficient')) {
-        return `Cloud Archive permission error (${parsed.path || 'Firestore'}). Please sign out and reconnect Google Cloud Archive as ${AUTHORIZED_ADMIN_EMAIL}.`;
+        return context === 'member'
+          ? 'We could not complete your request right now due to a temporary service interruption. Please try again in a moment.'
+          : `Cloud Archive permission error (${parsed.path || 'Cloud Sync'}). Please sign out and reconnect Google Cloud Archive as ${AUTHORIZED_ADMIN_EMAIL}.`;
       }
-      return parsed.error;
+      if (lower.includes('unavailable') || lower.includes('network') || lower.includes('offline')) {
+        return context === 'member'
+          ? 'Unable to reach our servers right now. Please check your internet connection and try again.'
+          : 'Cloud Archive is temporarily unreachable. Please check your connection and click Refresh shortly.';
+      }
+      return context === 'member'
+        ? 'We are experiencing a temporary service interruption. Please try again in a few moments.'
+        : 'Cloud sync encountered a temporary issue. Please try refreshing again shortly.';
     }
   } catch {}
   return raw;
@@ -764,7 +897,7 @@ export async function fetchMemberVaultFromFirestore(
   | { status: 'deleted_in_cloud' }
 > {
   const cleanId = clampStr(vaultId, 128);
-  if (!isValidFirestoreDocId(cleanId)) {
+  if (!isValidFirestoreDocId(cleanId) || isFirestoreQuotaCooldownActive()) {
     return { status: 'not_found' };
   }
 
@@ -789,6 +922,7 @@ export async function fetchMemberVaultFromFirestore(
       },
     };
   } catch (err) {
+    markQuotaCooldownIfNeeded(err);
     if (isFirestorePermissionOrExistsError(err)) {
       // Master Gate rejected read because parent family_registrations/{reg_id} was deleted in Cloud Firestore
       return { status: 'deleted_in_cloud' };
@@ -913,6 +1047,7 @@ export async function deleteFamilyRegistrationFromFirestore(
   for (const photoId of uniquePhotoIds) {
     await deleteFamilyPhotoFromFirestore(photoId);
   }
+  invalidateFirestoreCollectionCaches();
 }
 
 export async function deleteNewMemberApplicationFromFirestore(
@@ -970,6 +1105,7 @@ export async function deleteNewMemberApplicationFromFirestore(
   for (const photoId of uniquePhotoIds) {
     await deleteFamilyPhotoFromFirestore(photoId);
   }
+  invalidateFirestoreCollectionCaches();
 }
 
 export async function deleteMemberFromFirestore(coupleId: string): Promise<void> {

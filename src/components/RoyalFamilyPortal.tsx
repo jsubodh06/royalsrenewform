@@ -51,6 +51,7 @@ import {
 import { RoyalLogo } from './RoyalLogo.tsx';
 import { PhotoLightboxModal } from './PhotoLightboxModal.tsx';
 import { getDisplayImageSrc, isExternalCloudUrl, downloadMediaImage } from '../lib/media.ts';
+import { formatFirestoreErrorMessage } from '../lib/firestoreStore.ts';
 
 export interface ChildItem {
   id: string;
@@ -1591,7 +1592,10 @@ export function RoyalFamilyPortal({ onOpenAdmin }: RoyalFamilyPortalProps) {
       setCurrentView('success');
       triggerConfettiFanfare();
     } catch (err: any) {
-      setSubmitError(err?.message || 'Failed to submit family registration. Please try again.');
+      setSubmitError(
+        formatFirestoreErrorMessage(err, 'member') ||
+          'Failed to submit family registration. Please try again.'
+      );
     } finally {
       setSubmitting(false);
     }

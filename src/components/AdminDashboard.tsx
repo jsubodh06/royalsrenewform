@@ -59,8 +59,8 @@ import {
   fetchAllFamilyRegistrationsFromFirestore,
   fetchAllNewMemberApplicationsFromFirestore,
   formatFirestoreErrorMessage,
-  resolvePhotoFromFirestore,
-  saveMemberVaultsToFirestore
+  getCachedPhotoFromFirestore,
+  resolvePhotoFromFirestore
 } from '../lib/firestoreStore.ts';
 import { RoyalLogo } from './RoyalLogo.tsx';
 import { PhotoLightboxModal, PreviewPhotoState } from './PhotoLightboxModal.tsx';
@@ -96,8 +96,7 @@ import {
   deleteAdminFamilyRegistrationApi,
   deleteAdminNewMemberApplicationApi,
   deleteAdminMemberApi,
-  reconcileAdminCloudApi,
-  encryptAdminVaultsApi
+  reconcileAdminCloudApi
 } from '../lib/api.ts';
 import {
   AdminSession,
@@ -114,24 +113,37 @@ function CloudAwareImage({
   url,
   alt,
   className,
+  allowCloudFallback = false,
 }: {
   url: string;
   alt: string;
   className?: string;
+  allowCloudFallback?: boolean;
 }) {
-  const [src, setSrc] = useState<string | null>(() => getDisplayImageSrc(url));
+  const resolveInitialSrc = (targetUrl: string): string | null => {
+    const cachedCloud = getCachedPhotoFromFirestore(targetUrl);
+    if (cachedCloud) return cachedCloud;
+    // In table/card lists, avoid firing hundreds of /api/family/photo requests & Firestore reads on mount;
+    // photos load on demand when clicking a photo button or opening the family detail modal.
+    if (!allowCloudFallback && extractPhotoIdFromUrl(targetUrl)) {
+      return null;
+    }
+    return getDisplayImageSrc(targetUrl);
+  };
+
+  const [src, setSrc] = useState<string | null>(() => resolveInitialSrc(url));
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    setSrc(getDisplayImageSrc(url));
+    setSrc(resolveInitialSrc(url));
     setFailed(false);
-  }, [url]);
+  }, [url, allowCloudFallback]);
 
   if (!src || failed) {
     return (
       <span
-        className={`inline-flex items-center justify-center bg-[#FAF7F2] text-[#A8A29E] ${className || 'w-6 h-6 rounded border border-[#D9CDB8]'}`}
-        title="Photo unavailable on current host"
+        className={`inline-flex items-center justify-center bg-[#FAF7F2] text-[#8C6D2B] ${className || 'w-6 h-6 rounded border border-[#D9CDB8]'}`}
+        title={allowCloudFallback ? 'Click View Full to load photo' : 'Click to preview photo'}
       >
         <ImageIcon className="w-3.5 h-3.5" />
       </span>
@@ -142,8 +154,9 @@ function CloudAwareImage({
     <img
       src={src}
       alt={alt}
+      loading="lazy"
       onError={async () => {
-        if (src && !src.startsWith('data:')) {
+        if (allowCloudFallback && src && !src.startsWith('data:')) {
           const cloudSrc = await resolvePhotoFromFirestore(url).catch(() => null);
           if (cloudSrc) {
             setSrc(cloudSrc);
@@ -471,7 +484,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setDeleteSuccessMsg(
           `Permanently removed family registration ${primaryRegId} (${reg.husband_name || ''} & ${reg.wife_name || ''}) from the database.`
         );
-        await Promise.all([loadFamilyRegistrations(), loadNewApplications()]);
+        await Promise.all([loadFamilyRegistrations(true), loadNewApplications(true)]);
       } else if (deleteTarget.kind === 'application') {
         const app = deleteTarget.app;
         const primaryAppId = String(app?.app_id || app?._docId || '').trim();
@@ -585,7 +598,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setDeleteSuccessMsg(
           `Permanently removed application ${primaryAppId} (${app.applicant_name || ''}) from the database.`
         );
-        await Promise.all([loadNewApplications(), loadFamilyRegistrations()]);
+        await Promise.all([loadNewApplications(true), loadFamilyRegistrations(true)]);
       } else if (deleteTarget.kind === 'member') {
         const m = deleteTarget.member;
         const coupleId = String(m?.couple_id || '').trim().toUpperCase();
@@ -682,7 +695,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return result;
   };
 
-  const loadFamilyRegistrations = async () => {
+  const loadFamilyRegistrations = async (forceRefresh = false) => {
     if (!adminToken) return;
     setLoadingFamilyRegs(true);
     setCloudError(null);
@@ -690,8 +703,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const localPromise = getAdminFamilyRegistrationsApi(adminToken);
       const cloudPromise = isFirebaseAdmin
-        ? fetchAllFamilyRegistrationsFromFirestore().catch((err) => {
-            setCloudError(formatFirestoreErrorMessage(err));
+        ? fetchAllFamilyRegistrationsFromFirestore(forceRefresh).catch((err) => {
+            setCloudError(formatFirestoreErrorMessage(err, 'admin'));
             return null;
           })
         : Promise.resolve(null);
@@ -726,17 +739,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           reconcileAdminCloudApi(adminToken, { cloudRegIds, snapshotTimestampMs }).catch(() => null);
         }
 
-        // Backfill encrypted member lookup vaults & local SQLite cache for all cloud dossiers
-        if (filteredCloud.length > 0) {
-          encryptAdminVaultsApi(adminToken, filteredCloud)
-            .then((vaultRes) => {
-              if (vaultRes?.vaultEntries?.length) {
-                return saveMemberVaultsToFirestore(vaultRes.vaultEntries);
-              }
-            })
-            .catch(() => null);
-        }
-
         const activeLocalList = localList.filter((r: any) => {
           const rid = String(r?.reg_id || '').trim().toUpperCase();
           return cloudRegIdSet.has(rid) || getRecordTimestamp(r) > cutoffMs;
@@ -761,15 +763,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const loadNewApplications = async () => {
+  const loadNewApplications = async (forceRefresh = false) => {
     if (!adminToken) return;
     setLoadingNewApplications(true);
     const snapshotTimestampMs = Date.now();
     try {
       const localPromise = getAdminNewMemberApplicationsApi(adminToken);
       const cloudPromise = isFirebaseAdmin
-        ? fetchAllNewMemberApplicationsFromFirestore().catch((err) => {
-            setCloudError(formatFirestoreErrorMessage(err));
+        ? fetchAllNewMemberApplicationsFromFirestore(forceRefresh).catch((err) => {
+            setCloudError(formatFirestoreErrorMessage(err, 'admin'));
             return null;
           })
         : Promise.resolve(null);
@@ -1459,17 +1461,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Lifecycle listeners
+  // 1. Load Cloud Firestore collections once Firebase Auth state settles (decoupled from roster filters & tabs)
+  useEffect(() => {
+    if (adminToken && firebaseAuthReady) {
+      loadFamilyRegistrations(false);
+      loadNewApplications(false);
+    }
+  }, [adminToken, firebaseAuthReady, isFirebaseAdmin]);
+
+  // 2. Load local roster, overview, corrections, and email config
   useEffect(() => {
     if (adminToken) {
       loadOverview();
-      loadFamilyRegistrations();
-      loadNewApplications();
       loadMembers();
       loadCorrections();
       loadEmailConfig();
     }
-  }, [adminToken, isFirebaseAdmin, firebaseAuthReady, verificationFilter, year2Filter, correctionFilter, pagination.page]);
+  }, [adminToken, verificationFilter, year2Filter, correctionFilter, pagination.page]);
 
+  // 3. Load secondary admin tabs on demand (family & applications use cached state unless Refresh is clicked)
   useEffect(() => {
     if (adminToken && activeTab === 'audit') {
       loadAuditLogs(auditPagination.page);
@@ -1480,12 +1490,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (adminToken && activeTab === 'sms') {
       loadSmsConfig();
       loadRecentOtps();
-    }
-    if (adminToken && activeTab === 'family') {
-      loadFamilyRegistrations();
-    }
-    if (adminToken && activeTab === 'applications') {
-      loadNewApplications();
     }
     if (adminToken && activeTab === 'email') {
       loadEmailConfig(true);
@@ -1860,8 +1864,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             type="button"
             onClick={() => {
               loadOverview();
-              loadFamilyRegistrations();
-              loadNewApplications();
+              loadFamilyRegistrations(true);
+              loadNewApplications(true);
               loadMembers();
               loadCorrections();
               if (activeTab === 'audit') loadAuditLogs();
@@ -1910,9 +1914,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {cloudError && isFirebaseAdmin && (
-        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
-          <span>{cloudError}</span>
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 mt-0.5" />
+            <span className="leading-relaxed">{cloudError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              loadFamilyRegistrations(true);
+              loadNewApplications(true);
+            }}
+            disabled={loadingFamilyRegs || loadingNewApplications}
+            className="self-start sm:self-auto px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-[11px] font-semibold transition-colors cursor-pointer shrink-0 disabled:opacity-60"
+          >
+            Try Again
+          </button>
         </div>
       )}
 
@@ -2025,10 +2042,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="flex items-center gap-1 overflow-x-auto">
           <button
             type="button"
-            onClick={() => {
-              setActiveTab('family');
-              loadFamilyRegistrations();
-            }}
+            onClick={() => setActiveTab('family')}
             className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
               activeTab === 'family'
                 ? 'bg-[#1C1917] text-[#FAF7F2] shadow-2xs'
@@ -2041,10 +2055,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              setActiveTab('applications');
-              loadNewApplications();
-            }}
+            onClick={() => setActiveTab('applications')}
             className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
               activeTab === 'applications'
                 ? 'bg-[#1C1917] text-[#FAF7F2] shadow-2xs'
@@ -2184,7 +2195,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <button
                 type="button"
-                onClick={loadFamilyRegistrations}
+                onClick={() => loadFamilyRegistrations(true)}
                 disabled={loadingFamilyRegs}
                 className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FAF7F2] border border-[#D9CDB8] text-xs font-semibold text-[#1C1917] hover:bg-[#F2ECE1] transition-colors cursor-pointer"
               >
@@ -2813,7 +2824,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
               <button
                 type="button"
-                onClick={loadNewApplications}
+                onClick={() => loadNewApplications(true)}
                 disabled={loadingNewApplications}
                 className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FAF7F2] border border-[#D9CDB8] text-xs font-semibold text-[#1C1917] hover:bg-[#F2ECE1] transition-colors cursor-pointer"
               >
@@ -5191,6 +5202,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <CloudAwareImage
                               url={viewingFamilyModal.husband_photo_url}
                               alt={viewingFamilyModal.husband_name}
+                              allowCloudFallback
                               className="w-20 h-20 rounded-xl object-cover border border-[#D9CDB8] hover:scale-105 transition-transform"
                             />
                           </button>
@@ -5277,6 +5289,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <CloudAwareImage
                               url={viewingFamilyModal.wife_photo_url}
                               alt={viewingFamilyModal.wife_name}
+                              allowCloudFallback
                               className="w-20 h-20 rounded-xl object-cover border border-[#D9CDB8] hover:scale-105 transition-transform"
                             />
                           </button>
@@ -5346,6 +5359,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <CloudAwareImage
                         url={viewingFamilyModal.couple_photo_url}
                         alt="Couple Photo"
+                        allowCloudFallback
                         className="max-h-52 rounded-xl object-contain border border-[#D9CDB8] hover:opacity-95 transition-opacity"
                       />
                     </button>
@@ -5413,6 +5427,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <CloudAwareImage
                         url={viewingFamilyModal.family_photo_url}
                         alt="Royal Family Portrait"
+                        allowCloudFallback
                         className="max-h-52 rounded-xl object-contain border border-[#D9CDB8] hover:opacity-95 transition-opacity"
                       />
                     </button>
@@ -5509,6 +5524,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <CloudAwareImage
                                   url={child.photo_url}
                                   alt={child.name}
+                                  allowCloudFallback
                                   className="w-16 h-16 rounded-lg object-cover border border-[#D9CDB8]"
                                 />
                               </button>
