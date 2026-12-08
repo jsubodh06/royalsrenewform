@@ -52,6 +52,11 @@ import { RoyalLogo } from './RoyalLogo.tsx';
 import { PhotoLightboxModal } from './PhotoLightboxModal.tsx';
 import { getDisplayImageSrc, isExternalCloudUrl, downloadMediaImage } from '../lib/media.ts';
 import { formatFirestoreErrorMessage } from '../lib/firestoreStore.ts';
+import {
+  ALLOWED_PROVIDERS_SUMMARY,
+  checkEmailFormatAndTypos,
+  validateTrustedOtpEmail,
+} from '../lib/emailValidation.ts';
 
 export interface ChildItem {
   id: string;
@@ -506,8 +511,8 @@ function getMembershipFeeWindowStatus(now = new Date()): FeeWindowStatus {
     day = Number(parts.find((p) => p.type === 'day')?.value || day);
   } catch {}
 
-  const isRenewalClosed = month === 12 && day > 6;
-  const isLateWindow = month === 12 && day >= 1 && day <= 6;
+  const isRenewalClosed = month === 12 && day > 13;
+  const isLateWindow = month === 12 && day >= 1 && day <= 13;
   const isRegularWindow = month === 11 && day >= 20 && day <= 30;
   const isBeforeCollection = !isRenewalClosed && !isLateWindow && !isRegularWindow;
 
@@ -520,8 +525,8 @@ function getMembershipFeeWindowStatus(now = new Date()): FeeWindowStatus {
       isRenewalClosed: true,
       isBeforeCollection: false,
       renewalFeeFormatted: 'New Entry',
-      statusHeading: 'Existing Member Renewals Closed (After 6 Dec 2026)',
-      statusDetail: 'After 6 Dec 2026, existing members will be considered as a New Entry (₹60,000 Fees + ₹40,000 One-Time Registration Fees).',
+      statusHeading: 'Existing Member Renewals Closed (After 13 Dec 2026)',
+      statusDetail: 'After 13 Dec 2026, existing members will be considered as a New Entry (₹60,000 Fees + ₹40,000 One-Time Registration Fees).',
     };
   }
 
@@ -534,8 +539,8 @@ function getMembershipFeeWindowStatus(now = new Date()): FeeWindowStatus {
       isRenewalClosed: false,
       isBeforeCollection: false,
       renewalFeeFormatted: '₹70,000',
-      statusHeading: 'Existing Member Fee: ₹70,000 (1–6 Dec 2026)',
-      statusDetail: 'From 1 Dec to 6 Dec 2026, existing member renewal fee is ₹70,000 (with penalty). After 6 Dec 2026, existing members will be considered as a New Entry.',
+      statusHeading: 'Existing Member Fee: ₹70,000 (1–13 Dec 2026)',
+      statusDetail: 'From 1 Dec to 13 Dec 2026, existing member renewal fee is ₹70,000 (with penalty). After 13 Dec 2026, existing members will be considered as a New Entry.',
     };
   }
 
@@ -549,7 +554,7 @@ function getMembershipFeeWindowStatus(now = new Date()): FeeWindowStatus {
       isBeforeCollection: false,
       renewalFeeFormatted: '₹60,000',
       statusHeading: 'Existing Member Fee Open: ₹60,000 (20–30 Nov 2026)',
-      statusDetail: 'From 20 Nov to 30 Nov 2026, existing member fee is ₹60,000 (₹70,000 with penalty from 1–6 Dec 2026). After 6 Dec 2026, existing members will be considered as a New Entry.',
+      statusDetail: 'From 20 Nov to 30 Nov 2026, existing member fee is ₹60,000 (₹70,000 with penalty from 1–13 Dec 2026). After 13 Dec 2026, existing members will be considered as a New Entry.',
     };
   }
 
@@ -562,7 +567,7 @@ function getMembershipFeeWindowStatus(now = new Date()): FeeWindowStatus {
     isBeforeCollection: true,
     renewalFeeFormatted: '₹60,000',
     statusHeading: 'Existing Member Fee Window: 20–30 Nov 2026',
-    statusDetail: 'Existing: ₹60,000 (20–30 Nov 2026), ₹70,000 with penalty (1–6 Dec 2026). After 6 Dec 2026, existing members will be considered as a New Entry.',
+    statusDetail: 'Existing: ₹60,000 (20–30 Nov 2026), ₹70,000 with penalty (1–13 Dec 2026). After 13 Dec 2026, existing members will be considered as a New Entry.',
   };
 }
 
@@ -713,7 +718,7 @@ function MembershipFeeSubmissionSection({
               </div>
               <div className="py-3 flex items-center justify-between gap-3 sm:gap-4">
                 <dt className="text-[#44403C] font-medium min-w-0">
-                  <span>1 Dec – 6 Dec 2026</span>
+                  <span>1 Dec – 13 Dec 2026</span>
                   {feeStatus.isLateWindow && (
                     <span className="ml-2 text-[10px] font-bold uppercase tracking-[0.12em] text-amber-800 whitespace-nowrap">
                       · Active Slab
@@ -732,7 +737,7 @@ function MembershipFeeSubmissionSection({
             <div className="p-3 rounded-xl bg-red-50/90 border border-red-200 text-red-900 text-[11px] flex items-start gap-2">
               <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
               <p className="leading-relaxed">
-                <strong>After 6 Dec 2026:</strong> Existing members will be considered as a <strong>New Entry</strong> (₹60,000 Fees + ₹40,000 One-Time Registration Fees).
+                <strong>After 13 Dec 2026:</strong> Existing members will be considered as a <strong>New Entry</strong> (₹60,000 Fees + ₹40,000 One-Time Registration Fees).
               </p>
             </div>
           </>
@@ -1313,14 +1318,15 @@ export function RoyalFamilyPortal({ onOpenAdmin }: RoyalFamilyPortalProps) {
     }
     if (membershipChoice === 'existing' && feeStatus.isRenewalClosed) {
       setGateFieldError('membership');
-      setGateError('After 6 Dec 2026, existing members are treated as a New Entry. Please choose New Member.');
+      setGateError('After 13 Dec 2026, existing members are treated as a New Entry. Please choose New Member.');
       gateMembershipRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       (gateMembershipRef.current?.querySelector('button:not([disabled])') as HTMLElement | null)?.focus({ preventScroll: true });
       return;
     }
-    if (!gateEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gateEmail.trim())) {
+    const emailValidation = validateTrustedOtpEmail(gateEmail);
+    if (!emailValidation.valid) {
       setGateFieldError('email');
-      setGateError('Please enter a valid email address.');
+      setGateError(emailValidation.error || 'Please enter a valid email address.');
       gateEmailInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       gateEmailInputRef.current?.focus({ preventScroll: true });
       return;
@@ -1618,8 +1624,11 @@ export function RoyalFamilyPortal({ onOpenAdmin }: RoyalFamilyPortalProps) {
       }
       if (!husbandEmail.trim()) {
         errors.husbandEmail = 'This field was missed — please enter Husband Email.';
-      } else if (!emailRegex.test(husbandEmail.trim())) {
-        errors.husbandEmail = 'Please enter a valid email address.';
+      } else {
+        const hCheck = checkEmailFormatAndTypos(husbandEmail);
+        if (!hCheck.valid) {
+          errors.husbandEmail = hCheck.error || 'Please enter a valid email address.';
+        }
       }
       if (!husbandInstagram.trim()) {
         errors.husbandInstagram = 'This field was missed — please enter Husband Instagram Handle.';
@@ -1658,8 +1667,11 @@ export function RoyalFamilyPortal({ onOpenAdmin }: RoyalFamilyPortalProps) {
       }
       if (!wifeEmail.trim()) {
         errors.wifeEmail = 'This field was missed — please enter Wife Email.';
-      } else if (!emailRegex.test(wifeEmail.trim())) {
-        errors.wifeEmail = 'Please enter a valid email address.';
+      } else {
+        const wCheck = checkEmailFormatAndTypos(wifeEmail);
+        if (!wCheck.valid) {
+          errors.wifeEmail = wCheck.error || 'Please enter a valid email address.';
+        }
       }
       if (!wifeInstagram.trim()) {
         errors.wifeInstagram = 'This field was missed — please enter Wife Instagram Handle.';
@@ -2221,7 +2233,7 @@ export function RoyalFamilyPortal({ onOpenAdmin }: RoyalFamilyPortalProps) {
                       ref={gateEmailInputRef}
                       type="email"
                       required
-                      placeholder="e.g. royalfamily@example.com"
+                      placeholder="e.g. yourname@gmail.com"
                       value={gateEmail}
                       onChange={(e) => {
                         setGateEmail(e.target.value);
@@ -2235,10 +2247,14 @@ export function RoyalFamilyPortal({ onOpenAdmin }: RoyalFamilyPortalProps) {
                       }`}
                     />
                   </div>
-                  {gateFieldError === 'email' && (
-                    <p className="mt-1.5 text-[11px] font-medium text-red-600 flex items-center gap-1">
-                      <AlertCircle className="w-3 h-3 shrink-0" />
-                      <span>This field was missed — please enter a valid email address.</span>
+                  {gateFieldError === 'email' ? (
+                    <p className="mt-1.5 text-[11px] font-medium text-red-600 flex items-start gap-1">
+                      <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" />
+                      <span>{gateError || 'Please enter a valid email address.'}</span>
+                    </p>
+                  ) : (
+                    <p className="mt-1.5 text-[11px] text-[#78716C] leading-relaxed">
+                      OTP is sent only to genuine providers ({ALLOWED_PROVIDERS_SUMMARY}).
                     </p>
                   )}
                 </div>

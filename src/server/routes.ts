@@ -29,6 +29,7 @@ import {
   checkFast2SmsWallet,
 } from './sms.ts';
 import { requestEmailOtp, verifyEmailOtp, getEmailConfigStatus, getVerifiedEmailConfigStatus, saveEmailConfig, resetEmailConfig, sendTestEmail } from './emailOtp.ts';
+import { validateTrustedOtpEmail, checkEmailFormatAndTypos } from '../lib/emailValidation.ts';
 import {
   buildRegistrationMatchSummary,
   collectHouseholdEmails,
@@ -1981,13 +1982,13 @@ function getRenewalWindowInfo(now = new Date()) {
   }).formatToParts(now);
   const month = Number(parts.find((p) => p.type === 'month')?.value || now.getMonth() + 1);
   const day = Number(parts.find((p) => p.type === 'day')?.value || now.getDate());
-  const isAfterDec6 = month === 12 && day > 6;
-  const isLateWindow = month === 12 && day >= 1 && day <= 6;
+  const isAfterDec13 = month === 12 && day > 13;
+  const isLateWindow = month === 12 && day >= 1 && day <= 13;
   const isRegularWindow = month === 11 && day >= 20 && day <= 30;
   return {
     month,
     day,
-    isAfterDec6,
+    isAfterDec13,
     isLateWindow,
     isRegularWindow,
     renewalFee: isLateWindow ? 70000 : 60000,
@@ -1999,19 +2000,23 @@ function getRenewalWindowInfo(now = new Date()) {
 apiRouter.post('/family/request-email-otp', async (req: Request, res: Response) => {
   try {
     const windowInfo = getRenewalWindowInfo();
-    const rawEmail = String(req.body?.email || '').trim().toLowerCase();
+    const emailValidation = validateTrustedOtpEmail(req.body?.email);
+    if (!emailValidation.valid) {
+      return res.status(400).json({ error: emailValidation.error });
+    }
+    const rawEmail = emailValidation.email;
     const membershipType = req.body?.membershipType === 'new' ? 'new' : 'existing';
-    if (membershipType === 'existing' && windowInfo.isAfterDec6) {
+    if (membershipType === 'existing' && windowInfo.isAfterDec13) {
       const existing = rawEmail
         ? db.prepare('SELECT id FROM family_registrations WHERE LOWER(husband_email) = ? OR LOWER(wife_email) = ? LIMIT 1').get(rawEmail, rawEmail)
         : null;
       if (!existing) {
         return res.status(403).json({
-          error: 'After 6 Dec 2026, existing member renewals are closed and existing members are considered as a New Entry. Please apply under New Member Application.'
+          error: 'After 13 Dec 2026, existing member renewals are closed and existing members are considered as a New Entry. Please apply under New Member Application.'
         });
       }
     }
-    const email = req.body?.email;
+    const email = rawEmail;
     const role = req.body?.role || 'husband';
     const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'https';
     const host = req.get('host');
@@ -2313,9 +2318,9 @@ apiRouter.post('/family/register', (req: Request, res: Response) => {
   try {
     const membershipType = req.body?.membership_type === 'new' ? 'new' : 'existing';
     const windowInfo = getRenewalWindowInfo();
-    if (membershipType === 'existing' && windowInfo.isAfterDec6) {
+    if (membershipType === 'existing' && windowInfo.isAfterDec13) {
       return res.status(403).json({
-        error: 'After 6 Dec 2026, existing member renewals are closed and existing members are considered as a New Entry. Please apply under New Member Application.'
+        error: 'After 13 Dec 2026, existing member renewals are closed and existing members are considered as a New Entry. Please apply under New Member Application.'
       });
     }
 
@@ -2543,9 +2548,23 @@ apiRouter.post('/family/register', (req: Request, res: Response) => {
       }
     }
 
-    const hEmail = husband_email.trim().toLowerCase();
-    const wEmail = wife_email.trim().toLowerCase();
-    const subEmail = (submitter_email || (subRole === 'wife' ? wEmail : hEmail)).trim().toLowerCase();
+    const hEmailCheck = checkEmailFormatAndTypos(husband_email);
+    if (!hEmailCheck.valid) {
+      return res.status(400).json({ error: `Husband Email: ${hEmailCheck.error}` });
+    }
+    const wEmailCheck = checkEmailFormatAndTypos(wife_email);
+    if (!wEmailCheck.valid) {
+      return res.status(400).json({ error: `Wife Email: ${wEmailCheck.error}` });
+    }
+
+    const hEmail = hEmailCheck.email;
+    const wEmail = wEmailCheck.email;
+    const rawSubEmail = (submitter_email || (subRole === 'wife' ? wEmail : hEmail)).trim().toLowerCase();
+    const subEmailCheck = validateTrustedOtpEmail(rawSubEmail);
+    if (!subEmailCheck.valid) {
+      return res.status(400).json({ error: subEmailCheck.error });
+    }
+    const subEmail = subEmailCheck.email;
 
     // Find any existing household registration matching submitter_email, husband_email, or wife_email
     const existing = db.prepare(`

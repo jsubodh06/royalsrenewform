@@ -8,6 +8,7 @@ import {
   computeVaultIdForEmail,
   signFamilyLookupToken,
 } from './memberVault.ts';
+import { validateTrustedOtpEmail } from '../lib/emailValidation.ts';
 
 const ROYALS_LOGO_DISK_PATH = path.resolve(
   process.cwd(),
@@ -503,10 +504,11 @@ export async function saveEmailConfig(config: {
 
 // 1. Request 6-digit Email OTP
 export async function requestEmailOtp(rawEmail: string, role: 'husband' | 'wife' = 'husband', baseUrl?: string) {
-  const email = (rawEmail || '').trim().toLowerCase();
-  if (!email || !email.includes('@')) {
-    throw new Error('Please enter a valid email address.');
+  const emailCheck = validateTrustedOtpEmail(rawEmail);
+  if (!emailCheck.valid) {
+    throw new Error(emailCheck.error || 'Please enter a valid email address.');
   }
+  const email = emailCheck.email;
 
   // Bypass OTP verification completely for allowlisted email
   if (OTP_BYPASS_EMAILS.has(email)) {
@@ -657,12 +659,13 @@ export async function requestEmailOtp(rawEmail: string, role: 'husband' | 'wife'
 
 // 2. Verify 6-digit Email OTP
 export function verifyEmailOtp(rawEmail: string, rawOtp: string, role: 'husband' | 'wife' = 'husband') {
-  const email = (rawEmail || '').trim().toLowerCase();
+  const emailCheck = validateTrustedOtpEmail(rawEmail);
   const otp = (rawOtp || '').trim();
 
-  if (!email) {
-    throw new Error('Email address is required.');
+  if (!emailCheck.valid) {
+    throw new Error(emailCheck.error || 'Email address is required.');
   }
+  const email = emailCheck.email;
 
   if (OTP_BYPASS_EMAILS.has(email)) {
     const existingInfo = buildExistingRegistrationCheck(email);
