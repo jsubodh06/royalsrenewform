@@ -1980,15 +1980,17 @@ function getRenewalWindowInfo(now = new Date()) {
     month: 'numeric',
     day: 'numeric',
   }).formatToParts(now);
+  const year = Number(parts.find((p) => p.type === 'year')?.value || now.getFullYear());
   const month = Number(parts.find((p) => p.type === 'month')?.value || now.getMonth() + 1);
   const day = Number(parts.find((p) => p.type === 'day')?.value || now.getDate());
-  const isAfterDec13 = month === 12 && day > 13;
-  const isLateWindow = month === 12 && day >= 1 && day <= 13;
-  const isRegularWindow = month === 11 && day >= 20 && day <= 30;
+  const isRenewalClosed = year > 2026 || (year === 2026 && month === 12 && day > 6);
+  const isLateWindow = year === 2026 && month === 12 && day >= 1 && day <= 6;
+  const isRegularWindow = year === 2026 && month === 11 && day >= 20 && day <= 30;
   return {
+    year,
     month,
     day,
-    isAfterDec13,
+    isRenewalClosed,
     isLateWindow,
     isRegularWindow,
     renewalFee: isLateWindow ? 70000 : 60000,
@@ -2006,13 +2008,13 @@ apiRouter.post('/family/request-email-otp', async (req: Request, res: Response) 
     }
     const rawEmail = emailValidation.email;
     const membershipType = req.body?.membershipType === 'new' ? 'new' : 'existing';
-    if (membershipType === 'existing' && windowInfo.isAfterDec13) {
+    if (membershipType === 'existing' && windowInfo.isRenewalClosed) {
       const existing = rawEmail
         ? db.prepare('SELECT id FROM family_registrations WHERE LOWER(husband_email) = ? OR LOWER(wife_email) = ? LIMIT 1').get(rawEmail, rawEmail)
         : null;
       if (!existing) {
         return res.status(403).json({
-          error: 'After 13 Dec 2026, existing member renewals are closed and existing members are considered as a New Entry. Please apply under New Member Application.'
+          error: 'Existing member renewals are now closed (after 6 Dec 2026). Existing members are considered as a New Entry — please apply under New Member Application.'
         });
       }
     }
@@ -2318,9 +2320,9 @@ apiRouter.post('/family/register', (req: Request, res: Response) => {
   try {
     const membershipType = req.body?.membership_type === 'new' ? 'new' : 'existing';
     const windowInfo = getRenewalWindowInfo();
-    if (membershipType === 'existing' && windowInfo.isAfterDec13) {
+    if (membershipType === 'existing' && windowInfo.isRenewalClosed) {
       return res.status(403).json({
-        error: 'After 13 Dec 2026, existing member renewals are closed and existing members are considered as a New Entry. Please apply under New Member Application.'
+        error: 'Existing member renewals are now closed (after 6 Dec 2026). Existing members are considered as a New Entry — please apply under New Member Application.'
       });
     }
 
